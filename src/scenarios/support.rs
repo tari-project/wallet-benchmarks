@@ -220,6 +220,7 @@ pub async fn await_confirmations(
                 Ok(TxState::Rejected { reason }) => {
                     if let Some(metric) = metrics.get_mut(*index) {
                         metric.outcome = TxOutcome::Failed;
+                        metric.fee = 0;
                         metric.error = Some(reason);
                     }
                     settled.push(*index);
@@ -660,5 +661,101 @@ mod tests {
         // Not counted as a failure, of the wallet or of the harness.
         assert_eq!(TxTally::of(std::slice::from_ref(&metric)).failed, 0);
         assert_eq!(count_infrastructure_failures(&[metric]), 0);
+    }
+
+    struct RejectingWallet;
+
+    #[async_trait]
+    impl WalletMode for RejectingWallet {
+        fn name(&self) -> &'static str {
+            "rejecting_wallet"
+        }
+
+        async fn version(&self) -> Result<Option<String>> {
+            Ok(None)
+        }
+
+        async fn reset(&self, _seed: &SeedEntry, _birthday: Birthday) -> Result<()> {
+            Ok(())
+        }
+
+        async fn shutdown(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn sync_to_tip(&self, _timeout: Duration) -> Result<ScanMetrics> {
+            Ok(ScanMetrics::default())
+        }
+
+        async fn refresh(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn scanned_height(&self) -> Result<u64> {
+            Ok(100)
+        }
+
+        async fn address(&self) -> Result<String> {
+            Ok("address".to_string())
+        }
+
+        async fn balance(&self) -> Result<Balance> {
+            Ok(Balance::default())
+        }
+
+        async fn unspent_amounts(&self) -> Result<Vec<u64>> {
+            Ok(Vec::new())
+        }
+
+        async fn spendable_amounts(&self) -> Result<Vec<u64>> {
+            Ok(Vec::new())
+        }
+
+        async fn send(&self, _request: SendRequest) -> Result<SendReceipt> {
+            Err(anyhow!("unused"))
+        }
+
+        async fn tx_state(&self, _tracker: &TxTracker) -> Result<TxState> {
+            Ok(TxState::Rejected {
+                reason: "inputs spent by competing transaction".to_string(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_broadcast_clears_its_recorded_fee() {
+        let mode: Arc<dyn WalletMode> = Arc::new(RejectingWallet);
+        let mut metrics = vec![TxMetric {
+            label: "s4-n8-tx1".to_string(),
+            tx_id: Some(42),
+            amount: 10_000,
+            fee: 250,
+            outcome: TxOutcome::Broadcast,
+            ..TxMetric::default()
+        }];
+
+        await_confirmations(
+            &mode,
+            &[Pending {
+                index: 0,
+                tracker: TxTracker::wallet_tx_id(42),
+            }],
+            &mut metrics,
+            3,
+            Duration::from_secs(1),
+            FAST_POLL,
+            Instant::now(),
+        )
+        .await;
+
+        assert_eq!(metrics[0].outcome, TxOutcome::Failed);
+        assert_eq!(
+            metrics[0].fee, 0,
+            "a rejected transaction never landed on chain, so its fee paid must be zero"
+        );
+        assert_eq!(
+            metrics[0].error.as_deref(),
+            Some("inputs spent by competing transaction")
+        );
     }
 }

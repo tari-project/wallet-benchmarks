@@ -97,7 +97,8 @@ impl Scenario for ScanScenario {
         // several blocks later, and the two readings have to describe the same chain.
         let snapshot_height = mode.scanned_height().await.unwrap_or(0);
         let before_balance = mode.balance().await.ok();
-        let before_utxos = mode.unspent_amounts().await.ok().map(|u| u.len() as u64);
+        let before_amounts = mode.unspent_amounts().await.ok();
+        let before_utxos = before_amounts.as_ref().map(|u| u.len() as u64);
         report.balance_start = before_balance.map_or(0, |b| b.total());
         report.utxos_start = before_utxos.unwrap_or(0);
 
@@ -124,16 +125,19 @@ impl Scenario for ScanScenario {
         // missing from the earlier reading and present in the later one for no reason but the
         // passage of blocks. A wallet that cannot answer as of a past height is compared as-is
         // and says so.
-        let (rediscovered, comparison) = match mode.unspent_amounts_at(snapshot_height).await {
-            Ok(Some(at_snapshot)) if snapshot_height > 0 => (
-                at_snapshot.len() as u64,
-                format!("as of height {snapshot_height}"),
-            ),
-            _ => (
-                report.utxos_end,
-                "at the rescan's own height; the chain moved in between".to_string(),
-            ),
-        };
+        let (rediscovered, snapshot_amounts, comparison) =
+            match mode.unspent_amounts_at(snapshot_height).await {
+                Ok(Some(at_snapshot)) if snapshot_height > 0 => (
+                    at_snapshot.len() as u64,
+                    Some(at_snapshot),
+                    format!("as of height {snapshot_height}"),
+                ),
+                _ => (
+                    report.utxos_end,
+                    None,
+                    "at the rescan's own height; the chain moved in between".to_string(),
+                ),
+            };
         report.note("snapshot_height", snapshot_height);
         report.note("utxos_rediscovered", rediscovered);
         report.note("utxo_comparison", comparison.clone());
@@ -149,23 +153,69 @@ impl Scenario for ScanScenario {
                  verified",
             ),
         }
-        if let Some(before) = before_balance {
-            // Totals, not spendable balances: a fresh scan has to mark every rediscovered
-            // output confirmed again, so `available` can legitimately differ on either side
-            // of the wipe while the wallet holds exactly the same money.
-            if before.total() != balance.total() {
-                report.fail(format!(
-                    "the rescan produced a balance of {} µT, the wallet held {} µT before the wipe",
-                    balance.total(),
-                    before.total()
-                ));
-            }
-            report.note("available_before", before.available);
-            report.note("available_after", balance.available);
-            report.reconcile(before.total());
+        match verify_rescan_balance(
+            before_balance.map(|b| b.total()),
+            before_amounts.as_deref(),
+            snapshot_amounts.as_deref(),
+            balance.total(),
+            &comparison,
+        ) {
+            Ok(expected_end) => {
+                if let Some(before) = before_balance {
+                    report.note("available_before", before.available);
+                }
+                report.note("available_after", balance.available);
+                report.reconcile(expected_end);
+            },
+            Err(reason) => {
+                if let Some(before) = before_balance {
+                    report.note("available_before", before.available);
+                    report.note("available_after", balance.available);
+                    report.reconcile(before.total());
+                }
+                report.fail(reason);
+            },
         }
         Ok(report)
     }
+}
+
+/// Verifies value conservation across a wipe-and-rescan, comparing held output sums at
+/// `snapshot_height` whenever both sides have height-pinned output lists and falling back to
+/// total wallet balance otherwise. Returns the expected closing `balance_end` for `reconcile`.
+fn verify_rescan_balance(
+    before_total: Option<u64>,
+    before_amounts: Option<&[u64]>,
+    snapshot_amounts: Option<&[u64]>,
+    after_total: u64,
+    comparison: &str,
+) -> std::result::Result<u64, String> {
+    let Some(before_total) = before_total else {
+        return Err(
+            "the wallet balance before the wipe could not be read, so the rescan cannot be \
+             verified"
+                .to_string(),
+        );
+    };
+    if let (Some(before_utxos), Some(at_snapshot)) = (before_amounts, snapshot_amounts) {
+        let expected_at_snapshot: u64 = before_utxos.iter().sum();
+        let observed_at_snapshot: u64 = at_snapshot.iter().sum();
+        if expected_at_snapshot != observed_at_snapshot {
+            return Err(format!(
+                "the rescan rediscovered {observed_at_snapshot} µT {comparison}, the wallet held \
+                 {expected_at_snapshot} µT before the wipe"
+            ));
+        }
+        let post_snapshot_delta = after_total.saturating_sub(observed_at_snapshot);
+        return Ok(before_total.saturating_add(post_snapshot_delta));
+    }
+    if before_total != after_total {
+        return Err(format!(
+            "the rescan produced a balance of {after_total} µT, the wallet held {before_total} µT \
+             before the wipe"
+        ));
+    }
+    Ok(before_total)
 }
 
 #[cfg(test)]
@@ -192,5 +242,44 @@ mod tests {
             "S7 has to name the checkpoint it runs at: {}",
             s7.description()
         );
+    }
+
+    #[test]
+    fn missing_pre_wipe_balance_fails_closed() {
+        let err = verify_rescan_balance(
+            None,
+            Some(&[1_000, 2_000]),
+            Some(&[1_000, 2_000]),
+            3_000,
+            "as of height 500",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("balance before the wipe could not be read"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn output_maturing_after_snapshot_height_does_not_fail_pinned_rescan() {
+        let expected_end = verify_rescan_balance(
+            Some(3_000),
+            Some(&[1_000, 2_000]),
+            Some(&[1_000, 2_000]),
+            3_500,
+            "as of height 500",
+        )
+        .unwrap();
+        assert_eq!(expected_end, 3_500);
+
+        let err = verify_rescan_balance(
+            Some(3_000),
+            Some(&[1_000, 2_000]),
+            Some(&[1_000]),
+            1_000,
+            "as of height 500",
+        )
+        .unwrap_err();
+        assert!(err.contains("as of height 500"), "{err}");
     }
 }
